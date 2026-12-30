@@ -13,6 +13,10 @@ Small reusable CI/CD building blocks with no application-specific configuration.
 
 The original two components retain their original paths and reviewed source bytes. The workflow here runs local test fixtures on Ubuntu; no Mac runner, signing, provider accounts, deployment, or automatic release integration is configured.
 
+## Pull request checks
+
+`toolkit-gate` is the final always-run GitHub Actions check for pull requests. Only an exact ordinary change to the root `README.md` can omit the deterministic toolkit test job. Changes to action code, templates, workflows, file modes, or any unrecognized paths run the actual tests. A missing, failed, or inconsistent classification or test result fails the gate instead of passing silently. Push and manual checks retain their existing behavior.
+
 ## Local verification
 
 Use Node.js 24:
