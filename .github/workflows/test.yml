@@ -1,0 +1,35 @@
+name: Linux toolkit checks
+on:
+  pull_request:
+    paths:
+      - 'actions/**'
+      - '.github/workflows/test.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'actions/**'
+      - '.github/workflows/test.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - name: Parse JavaScript
+        run: |
+          node --check actions/wait-for-workflows/wait.mjs
+          node --check actions/wait-for-workflows/wait.test.mjs
+          node --check actions/weekly-release/plan.mjs
+          node --check actions/weekly-release/plan.test.mjs
+      - name: Run deterministic tests
+        run: node --test actions/wait-for-workflows/wait.test.mjs actions/weekly-release/plan.test.mjs

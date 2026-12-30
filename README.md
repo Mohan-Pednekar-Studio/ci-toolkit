@@ -1,2 +1,24 @@
-# ci-toolkit
-Neutral, reusable CI tooling, workflow helpers and release planning tests.
+# CI Toolkit
+
+Small reusable CI/CD building blocks with no application-specific configuration.
+
+## Components
+
+- `actions/wait-for-workflows/`: a composite GitHub Action that reads the GitHub Actions API to wait for named workflows at an exact commit. Consumers must pin a reviewed immutable commit. Supply only the least privilege needed to read workflow status.
+- `actions/weekly-release/`: a pure, read-only planner that proposes a weekly release candidate from verified inputs. A proposal does not initiate an upload, tag, deployment, account change, or distribution.
+
+Both components retain their original paths and reviewed source bytes. The workflow here runs local test fixtures on Ubuntu; no Mac runner, signing, provider accounts, deployment, or automatic release integration is configured.
+
+## Local verification
+
+Use Node.js 24:
+
+```sh
+node --test actions/wait-for-workflows/wait.test.mjs actions/weekly-release/plan.test.mjs
+node --check actions/wait-for-workflows/wait.mjs
+node --check actions/weekly-release/plan.mjs
+```
+
+## Ownership and licensing
+
+A license decision remains with the owner. This scaffold does not include a license grant or imply open-source permission. Publication and consumer migration are separate decisions; do not repoint production consumers until the exact target commit has been reviewed.
