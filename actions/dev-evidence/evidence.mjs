@@ -20,6 +20,24 @@ const exactRun = (r,repo,branch,sha,gate,repositoryId)=>r?.workflow_id===gate.id
   r.repository?.id===repositoryId && r.head_repository?.id===repositoryId &&
   Number.isSafeInteger(r.id) && r.id>0 && Number.isSafeInteger(r.run_attempt) && r.run_attempt>0;
 const greenRun = r=>r.status==='completed' && r.conclusion==='success';
+// Positive unique provider IDs are required across the complete run list.
+function latestExactRun(data,repo,branch,sha,gate,repositoryId) {
+  if (!completeList(data,'workflow_runs') || !uniqueIDs(data.workflow_runs)) return undefined;
+  const matching=data.workflow_runs.filter(r=>r.workflow_id===gate.id && r.event===gate.event);
+  if (!matching.length || matching.some(r=>!exactRun(r,repo,branch,sha,gate,repositoryId) ||
+      !Number.isFinite(Date.parse(r.created_at)))) return undefined;
+  return matching.sort((a,b)=>Date.parse(b.created_at)-Date.parse(a.created_at)||b.id-a.id)[0];
+}
+const validId = value=>Number.isSafeInteger(value) && value>0;
+function uniqueIDs(rows) {
+  const seen=new Set();
+  for(const row of rows) {
+    if (!row || typeof row!=='object' || Array.isArray(row) || !validId(row.id) || seen.has(row.id)) return false;
+    seen.add(row.id);
+  }
+  return true;
+}
+
 // Run and required-job checks are strictly exact, complete and latest. A
 // newer pending/rerun or unknown provider is never replaced by old success.
 export async function exactDevGreenWithContract(repo,branch,sha,{runs,jobs,run},contract) {
@@ -33,17 +51,14 @@ export async function exactDevGreenWithContract(repo,branch,sha,{runs,jobs,run},
       g.jobs.some(name=>typeof name!=='string' || !name) ||
       new Set(g.jobs).size!==g.jobs.length)) return false;
   for (const gate of gates) {
-    const list=await runs(repo,gate,branch,sha);
-    if (!completeList(list,'workflow_runs')) return false;
-    const matching=list.workflow_runs.filter(r=>r.workflow_id===gate.id && r.event===gate.event);
-    if (!matching.length || matching.some(r=>!exactRun(r,repo,branch,sha,gate,repositoryId) ||
-        !Number.isFinite(Date.parse(r.created_at)))) return false;
-    const latest=matching.sort((a,b)=>Date.parse(b.created_at)-Date.parse(a.created_at)||b.id-a.id)[0];
-    if (!greenRun(latest)) return false;
-    const result=await jobs(repo,latest.id,latest.run_attempt);
-    if (!completeList(result,'jobs') || result.jobs.some(j=>j.run_id!==latest.id ||
+    const latest=latestExactRun(await runs(repo,gate,branch,sha),repo,branch,sha,gate,repositoryId);
+    if (!latest || !greenRun(latest)) return false;
+    // Capture scalar observations before asynchronous reads, not mutable rows.
+    const runId=latest.id, attempt=latest.run_attempt;
+    const result=await jobs(repo,runId,attempt);
+    if (!completeList(result,'jobs') || result.jobs.some(j=>j.run_id!==runId ||
         j.head_sha!==sha || j.head_branch!==branch || !Number.isSafeInteger(j.run_attempt) ||
-        j.run_attempt<1 || j.run_attempt>latest.run_attempt)) return false;
+        j.run_attempt<1 || j.run_attempt>attempt)) return false;
     if (!gate.jobs.every(name=>{
       const required=result.jobs.filter(j=>j.name===name);
       return required.length===1 && greenRun(required[0]) &&
@@ -51,16 +66,46 @@ export async function exactDevGreenWithContract(repo,branch,sha,{runs,jobs,run},
     })) return false;
     // A rerun may have begun during the job read. Never use a prior attempt's
     // success as evidence for the new attempt.
-    const current=await run(repo,latest.id);
-    if (!exactRun(current,repo,branch,sha,gate,repositoryId) || current.id!==latest.id ||
-        current.run_attempt!==latest.run_attempt || !greenRun(current)) return false;
+    const current=await run(repo,runId);
+    if (!exactRun(current,repo,branch,sha,gate,repositoryId) || current.id!==runId ||
+        current.run_attempt!==attempt || !greenRun(current)) return false;
+    // A new run ID can appear during the jobs or single-run read. Re-read
+    // the complete gate list and require the same green latest observation.
+    const final=latestExactRun(await runs(repo,gate,branch,sha),repo,branch,sha,gate,repositoryId);
+    if (!final || final.id!==runId || final.run_attempt!==attempt || !greenRun(final)) return false;
   }
   return true;
 }
-// The controller and the caller's last Linux job use the same provider proof.
+// The provider APIs expose total_count and numbered pages. Bound the proof
+// to 10 pages / 1,000 rows, never trust a partial or shifting snapshot.
+// Any inconsistency is an unavailable read, not an empty or successful list.
+const PAGE_SIZE=100, MAX_ROWS=1000;
+async function readAll(request,path,key) {
+  const rows=[], seen=new Set();
+  let total;
+  for(let page=1;page<=MAX_ROWS/PAGE_SIZE;page++) {
+    const response=await request(path+'&per_page='+PAGE_SIZE+'&page='+page);
+    const count=response?.total_count, items=response?.[key];
+    if (!Number.isSafeInteger(count) || count<0 || count>MAX_ROWS ||
+        (total!==undefined && count!==total) || !Array.isArray(items) ||
+        (Object.hasOwn(response,'truncated') && response.truncated!==false) ||
+        (Object.hasOwn(response,'incomplete_results') && response.incomplete_results!==false))
+      throw new Error('Unverified complete '+key+' pagination');
+    total=count;
+    if (items.length!==Math.min(PAGE_SIZE,total-rows.length) || !uniqueIDs(items))
+      throw new Error('Unverified complete '+key+' pagination');
+    for(const row of items) {
+      if(seen.has(row.id)) throw new Error('Repeated '+key+' ID during pagination');
+      seen.add(row.id); rows.push(row);
+    }
+    if(rows.length===total) return {total_count:total,[key]:rows};
+  }
+  throw new Error('Unbounded '+key+' pagination');
+}
+// No network or credentials: the read function is injected by the consumer.
 export const devEvidenceReader = request => ({
-  runs:(repo,gate,branch,sha)=>request('/repos/'+repo+'/actions/runs?branch='+encodeURIComponent(branch)+
-    '&head_sha='+sha+'&event='+encodeURIComponent(gate.event)+'&per_page=100'),
-  jobs:(repo,id)=>request('/repos/'+repo+'/actions/runs/'+id+'/jobs?filter=latest&per_page=100'),
+  runs:(repo,gate,branch,sha)=>readAll(request,'/repos/'+repo+'/actions/runs?branch='+encodeURIComponent(branch)+
+    '&head_sha='+sha+'&event='+encodeURIComponent(gate.event),'workflow_runs'),
+  jobs:(repo,id)=>readAll(request,'/repos/'+repo+'/actions/runs/'+id+'/jobs?filter=latest','jobs'),
   run:(repo,id)=>request('/repos/'+repo+'/actions/runs/'+id),
 });

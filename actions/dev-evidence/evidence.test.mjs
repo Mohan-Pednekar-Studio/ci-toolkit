@@ -29,7 +29,8 @@ test('exact both contracts, all required jobs and final re-read pass in order',a
   const f=fixture();
   assert.equal(await f.check(),true);
   assert.deepEqual(f.calls,[['runs',repo,101,'main',hash],['jobs',repo,201,1],['run',repo,201],
-    ['runs',repo,102,'main',hash],['jobs',repo,202,1],['run',repo,202]]);
+    ['runs',repo,101,'main',hash],['runs',repo,102,'main',hash],['jobs',repo,202,1],['run',repo,202],
+    ['runs',repo,102,'main',hash]]);
   f.lists.get(101)[0].run_attempt=2;
   assert.equal(await f.check(),true,'required jobs from earlier same-SHA attempt count');
 });
@@ -90,11 +91,111 @@ test('receipt metadata only: complete, live, unique, exact branch, run and SHA',
   assert.throws(()=>devReceiptPresent(data([{...a,expires_at:'invalid'}]),10,hash,now),/Mismatched/);
   assert.throws(()=>devReceiptPresent({total_count:2,artifacts:[a]},10,hash,now),/complete/);
 });
-test('reader only calls injected exact read paths with branch and event encoded',async()=>{
-  const paths=[],read=devEvidenceReader(async path=>{paths.push(path); return path;});
-  await read.runs(repo,{event:'test & proof'},'feature/item',hash);
-  await read.jobs(repo,201,1);
-  await read.run(repo,201);
-  assert.deepEqual(paths,['/repos/example/repo/actions/runs?branch=feature%2Fitem&head_sha='+hash+'&event=test%20%26%20proof&per_page=100',
-    '/repos/example/repo/actions/runs/201/jobs?filter=latest&per_page=100','/repos/example/repo/actions/runs/201']);
+test('newly created queued run during jobs or run read never becomes green proof',async()=>{
+  for(const timing of ['jobs','run']){
+    const f=fixture(),r=f.lists.get(101)[0],previous=f.api[timing];
+    f.api[timing]=async(...args)=>{
+      const result=await previous(...args);
+      f.lists.get(101).push({...r,id:205,created_at:'2026-01-01T13:00:00Z',status:'queued',conclusion:null});
+      return result;
+    };
+    assert.equal(await f.check(),false);
+    assert.deepEqual(f.calls.map(call=>call[0]),['runs','jobs','run','runs']);
+  }
+});
+test('final exact run list rejects changed attempt, newer green ID, ambiguous or incomplete read',async()=>{
+  for(const mode of ['attempt','green-new','duplicate','incomplete']){
+    const f=fixture(),r=f.lists.get(101)[0],old=f.api.runs;
+    let calls=0;
+    f.api.runs=async(...args)=>{
+      const data=await old(...args);
+      if(++calls!==2)return data;
+      if(mode==='attempt')return {total_count:1,workflow_runs:[{...r,run_attempt:2}]};
+      if(mode==='green-new')return {total_count:2,workflow_runs:[r,{...r,id:205,created_at:'2026-01-01T13:00:00Z'}]};
+      if(mode==='duplicate')return {total_count:2,workflow_runs:[r,r]};
+      return {total_count:2,workflow_runs:[r]};
+    };
+    assert.equal(await f.check(),false,mode);
+  }
+});
+const rows=(count, offset=0)=>Array.from({length:count},(_,i)=>({id:offset+i+1}));
+test('reader paginates exact read paths and aggregates >100 workflow runs and jobs',async()=>{
+  const paths=[];
+  const read=devEvidenceReader(async path=>{
+    paths.push(path);
+    if(!path.includes('page='))return {id:201};
+    const key=path.includes('/jobs?')?'jobs':'workflow_runs';
+    const total=key==='jobs'?203:101;
+    const page=Number(path.match(/&page=(\d+)$/)[1]),offset=(page-1)*100;
+    return {total_count:total,[key]:rows(Math.min(100,total-offset),offset)};
+  });
+  const runList=await read.runs(repo,{event:'test & proof'},'feature/item',hash);
+  const jobList=await read.jobs(repo,201,1);
+  assert.equal(runList.workflow_runs.length,101);assert.equal(runList.workflow_runs.at(-1).id,101);
+  assert.equal(jobList.jobs.length,203);assert.equal(jobList.jobs.at(-1).id,203);
+  assert.deepEqual(await read.run(repo,201),{id:201});
+  const runPath='/repos/example/repo/actions/runs?branch=feature%2Fitem&head_sha='+hash+'&event=test%20%26%20proof&per_page=100&page=';
+  const jobPath='/repos/example/repo/actions/runs/201/jobs?filter=latest&per_page=100&page=';
+  assert.deepEqual(paths,[runPath+'1',runPath+'2',jobPath+'1',jobPath+'2',jobPath+'3','/repos/example/repo/actions/runs/201']);
+});
+test('reader fails closed on inconsistent page count, duplication, truncation, malformed data and overflow',async()=>{
+  for(const key of ['workflow_runs','jobs']){
+    for (const mode of ['count-shift','repeat-id','within-duplicate','short','extra','bad-count','missing-array',
+      'invalid-id','null-row','sparse','truncated','incomplete','unbounded']){
+      const read=devEvidenceReader(async path=>{
+        const page=Number(path.match(/&page=(\d+)$/)[1]);
+        const data={total_count:101,[key]:page===1?rows(100):rows(1,100)};
+        if(mode==='unbounded')return {...data,total_count:1001};
+        if(mode==='bad-count')return {...data,total_count:'101'};
+        if(mode==='missing-array')return {total_count:101};
+        if(mode==='truncated')return {...data,truncated:true};
+        if(mode==='incomplete')return {...data,incomplete_results:true};
+        if(page===2 && mode==='count-shift')return {...data,total_count:102};
+        if(page===2 && mode==='repeat-id')return {...data,[key]:rows(1)};
+        if(page===1 && mode==='within-duplicate')data[key][99]=data[key][0];
+        if(page===1 && mode==='short')data[key].pop();
+        if(page===2 && mode==='extra')data[key].push({id:102});
+        if(page===1 && mode==='invalid-id')data[key][0]={id:'1'};
+        if(page===1 && mode==='null-row')data[key][0]=null;
+        if(page===1 && mode==='sparse')delete data[key][0];
+        return data;
+      });
+      const call=key==='jobs'?()=>read.jobs(repo,201):()=>read.runs(repo,{event:'push'},'main',hash);
+      await assert.rejects(call(),/pagination/,key+': '+mode);
+    }
+  }
+});
+test('reader handles empty result and exact 1,000-row cap without extra requests',async()=>{
+  let count=0;
+  const empty=devEvidenceReader(async()=>{count++;return {total_count:0,jobs:[]};});
+  assert.deepEqual(await empty.jobs(repo,201),{total_count:0,jobs:[]});assert.equal(count,1);
+  count=0;
+  const capped=devEvidenceReader(async()=>({total_count:1000,jobs:rows(100,count++*100)}));
+  const result=await capped.jobs(repo,201);
+  assert.equal(result.jobs.length,1000);assert.equal(count,10);
+});
+
+test('integrated paginated proof finds final-page required jobs and rejects new run during final-page read',async()=>{
+  for(const race of [false,true]){
+    const g=contract.devGates[0],f=fixture(),base=f.lists.get(g.id)[0];
+    const historical=Array.from({length:100},(_,i)=>({...base,id:1000+i,created_at:'2026-01-01T11:00:00Z'}));
+    let runs=[...historical,base];
+    const required=f.jobLists.get(base.id).map((j,i)=>({...j,id:5000+i}));
+    const jobs=[...Array.from({length:100},(_,i)=>({...required[0],id:4000+i,name:'additional-'+i})),...required];
+    const read=devEvidenceReader(async path=>{
+      const match=path.match(/&page=(\d+)$/);
+      if(!match){
+        assert.equal(path,'/repos/example/repo/actions/runs/201');
+        return base;
+      }
+      const page=Number(match[1]),offset=(page-1)*100;
+      if(path.includes('/jobs?')){
+        if(race && page===2)runs=[...runs,{...base,id:300,created_at:'2026-01-01T13:00:00Z',status:'queued',conclusion:null}];
+        return {total_count:jobs.length,jobs:jobs.slice(offset,offset+100)};
+      }
+      return {total_count:runs.length,workflow_runs:runs.slice(offset,offset+100)};
+    });
+    assert.equal(await exactDevGreenWithContract(repo,'main',hash,read,
+      {repositoryId:contract.repositoryId,devGates:[g]}),!race);
+  }
 });
