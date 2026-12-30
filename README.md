@@ -9,6 +9,8 @@ Small reusable CI/CD building blocks with no application-specific configuration.
 
 - `actions/dev-evidence/`: injected read-only verification of exact source checks and receipt metadata; the actual trusted project contract and scheduling authority live with the consumer.
 
+- `templates/main-ruleset/`: a neutral import-only default-branch protection template and deterministic generator. Supply actual always-run required check names after review; no settings or repository policy are changed by the generator.
+
 The original two components retain their original paths and reviewed source bytes. The workflow here runs local test fixtures on Ubuntu; no Mac runner, signing, provider accounts, deployment, or automatic release integration is configured.
 
 ## Local verification
@@ -16,7 +18,7 @@ The original two components retain their original paths and reviewed source byte
 Use Node.js 24:
 
 ```sh
-node --test actions/*/*.test.mjs
+node --test actions/*/*.test.mjs templates/*/*.test.mjs
 node --check actions/wait-for-workflows/wait.mjs
 node --check actions/weekly-release/plan.mjs
 node --check actions/dev-evidence/evidence.mjs
