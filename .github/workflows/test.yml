@@ -1,10 +1,6 @@
 name: Linux toolkit checks
 on:
   pull_request:
-    paths:
-      - 'actions/**'
-      - 'templates/**'
-      - '.github/workflows/test.yml'
   push:
     branches: [main]
     paths:
@@ -17,7 +13,56 @@ permissions:
   contents: read
 
 jobs:
+  classify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      run_tests: ${{ steps.classify.outputs.run_tests }}
+    steps:
+      - uses: actions/checkout@v7
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: classify
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          # Push and manual runs keep their existing test contract.
+          if [[ "$EVENT" != pull_request ]]; then
+            echo 'run_tests=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          [[ "$BASE_SHA" =~ ^[a-f0-9]{40}$ && "$HEAD_SHA" =~ ^[a-f0-9]{40}$ ]]
+          git cat-file -e "$BASE_SHA^{commit}"
+          git cat-file -e "$HEAD_SHA^{commit}"
+          # Compare the complete PR change set; splitting renames exposes both endpoints.
+          raw="$(mktemp)"
+          trap 'rm -f "$raw"' EXIT
+          git diff --raw --no-renames --no-abbrev -z "$BASE_SHA...$HEAD_SHA" -- > "$raw"
+          mapfile -d '' -t changes < "$raw"
+          run_tests=true
+          if (( ${#changes[@]} == 2 )); then
+            meta=${changes[0]}
+            path=${changes[1]}
+            # The only existing root documentation file is README.md.
+            # Unknown paths, unusual modes, and all actions/templates/workflow changes test.
+            if [[ "$path" == README.md ]] && [[ "$meta" =~ ^:([0-7]{6})\ ([0-7]{6})\ [a-f0-9]{40}\ [a-f0-9]{40}\ ([AMD])$ ]]; then
+              old=${BASH_REMATCH[1]} new=${BASH_REMATCH[2]} status=${BASH_REMATCH[3]}
+              if [[ "$status:$old:$new" == M:100644:100644 || "$status:$old:$new" == A:000000:100644 || "$status:$old:$new" == D:100644:000000 ]]; then
+                run_tests=false
+              fi
+            fi
+          fi
+          printf 'run_tests=%s\n' "$run_tests" >> "$GITHUB_OUTPUT"
+          printf 'Toolkit tests required: %s\n' "$run_tests"
   test:
+    needs: classify
+    if: needs.classify.outputs.run_tests == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -39,3 +84,22 @@ jobs:
           node --check templates/main-ruleset/materialize-ruleset.test.mjs
       - name: Run deterministic tests
         run: node --test actions/*/*.test.mjs templates/*/*.test.mjs
+  toolkit-gate:
+    if: ${{ always() }}
+    needs: [classify, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Require actual evidence or verified documentation-only change
+        shell: bash
+        env:
+          CLASSIFIER_RESULT: ${{ needs.classify.result }}
+          RUN_TESTS: ${{ needs.classify.outputs.run_tests }}
+          TEST_RESULT: ${{ needs.test.result }}
+        run: |
+          set -euo pipefail
+          case "$CLASSIFIER_RESULT:$RUN_TESTS:$TEST_RESULT" in
+            success:true:success) echo 'Toolkit tests completed successfully.' ;;
+            success:false:skipped) echo 'Verified root README-only change; no toolkit build or test needed.' ;;
+            *) echo 'Toolkit verification missing, failed or cancelled.' >&2; exit 1 ;;
+          esac
