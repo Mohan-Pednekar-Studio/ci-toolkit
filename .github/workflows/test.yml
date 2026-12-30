@@ -31,5 +31,7 @@ jobs:
           node --check actions/wait-for-workflows/wait.test.mjs
           node --check actions/weekly-release/plan.mjs
           node --check actions/weekly-release/plan.test.mjs
+          node --check actions/dev-evidence/evidence.mjs
+          node --check actions/dev-evidence/evidence.test.mjs
       - name: Run deterministic tests
-        run: node --test actions/wait-for-workflows/wait.test.mjs actions/weekly-release/plan.test.mjs
+        run: node --test actions/*/*.test.mjs
