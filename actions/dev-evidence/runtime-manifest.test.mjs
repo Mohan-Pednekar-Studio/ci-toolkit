@@ -48,3 +48,41 @@ test('stale, cross-repo, wrong source, wrong receipt and missing bindings fail c
  ]){const f=fixture();mutate(f);assert.equal(compare(f),null);}
  assert.equal(compare({}),null);assert.equal(compare({prospective:{runtime:{toolchain:{runnerLabel:'xcode-27'}}}}),null);
 });
+
+test('identical malformed values are not a valid runtime or receipt observation',()=>{
+  for(const [field,value] of [
+    ['runnerLabel',['xcode-27']],['osVersion',[27.1]],['osVersion',27.1],
+    ['xcodeBuild',['27A9275']],['sdkBuild',['27A123']],['imageRevision',['image-2027-01-01']]
+  ]){
+    const f=fixture();
+    f.archive.runtime.toolchain[field]=value;
+    f.prospective.runtime.toolchain[field]=structuredClone(value);
+    assert.equal(compare(f),null,field+':'+JSON.stringify(value));
+  }
+  for(const [field,value] of [['version',['1.2.3']],['build',42],['build',['42']]]){
+    const f=fixture();f.receipt[field]=value;
+    assert.equal(compare(f),null,field+':'+JSON.stringify(value));
+  }
+});
+test('producer proof schemas reject unknown own fields and accessor substitutions',()=>{
+  for(const proof of ['source','receipt']){
+    for(const extra of [
+      o=>{o.extra='unknown';},
+      o=>{Object.defineProperty(o,'extra',{value:'hidden'});},
+      o=>{o[Symbol('unknown')]='hidden';}
+    ]){
+      const f=fixture();extra(f[proof]);
+      assert.equal(compare(f),null,proof);
+    }
+  }
+  for(const [proof,field] of [['source','kind'],['receipt','version']]){
+    const f=fixture();let reads=0;const v=f[proof][field];
+    Object.defineProperty(f[proof],field,{enumerable:true,get(){reads++;return v;}});
+    assert.equal(compare(f),null,proof);assert.equal(reads,0,'must not invoke accessor');
+  }
+  // Real producer output may be frozen. Field order does not alter equality.
+  const f=fixture();const expected=compare(f);
+  f.source=Object.freeze(Object.fromEntries(Object.entries(f.source).reverse()));
+  f.receipt=Object.freeze(Object.fromEntries(Object.entries(f.receipt).reverse()));
+  assert.deepEqual(compare(f),expected);
+});
