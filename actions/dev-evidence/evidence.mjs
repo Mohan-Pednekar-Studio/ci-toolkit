@@ -120,10 +120,14 @@ export function observeDevBaseline({repository,branch,metadata,last,run,jobs,art
   try {
     const repositoryId=contract?.repositoryId, workflowId=contract?.workflowId;
     const path=contract?.workflowPath, archiveName=contract?.archiveJob, distributeName=contract?.distributionJob;
+    const archiveLabels=contract?.archiveRunnerLabels, distributionLabels=contract?.distributionRunnerLabels;
+    const exactLabels=(labels,pattern)=>Array.isArray(labels)&&labels.length>0&&labels.every(l=>typeof l==='string'&&pattern.test(l))&&new Set(labels).size===labels.length;
     if (branch!=='main'||contract?.repository!==repository||!validId(repositoryId)||!validId(workflowId)||
       typeof path!=='string'||!/^\.github\/workflows\/[A-Za-z0-9_.-]+\.ya?ml$/.test(path)||
       typeof archiveName!=='string'||!archiveName||typeof distributeName!=='string'||!distributeName||
-      archiveName===distributeName||!Number.isFinite(now)) return null;
+      archiveName===distributeName||!Number.isFinite(now)||
+      !exactLabels(archiveLabels,/^(?:macos(?:-[A-Za-z0-9.-]+)?|xcode-[0-9]+(?:\.[0-9]+)*)$/)||
+      !exactLabels(distributionLabels,/^ubuntu(?:-[A-Za-z0-9.-]+)?$/)) return null;
     const identity=x=>x?.id===repositoryId&&x.full_name===repository;
     if (!identity(metadata)||metadata.private!==false||last?.repository!==repository||
       last.conclusion!=='success'||last.devReceipt!==true||!validId(last.runId)||
@@ -143,8 +147,8 @@ export function observeDevBaseline({repository,branch,metadata,last,run,jobs,art
     const validJob=j=>greenRun(j)&&j.run_attempt===run.run_attempt&&
       typeof j.runner_name==='string'&&j.runner_name.length>0&&Array.isArray(j.labels);
     if (a.length!==1||d.length!==1||!validJob(a[0])||!validJob(d[0])||
-      !a[0].labels.some(l=>typeof l==='string'&&/^macos(?:-|$)/i.test(l))||
-      !d[0].labels.some(l=>typeof l==='string'&&/^ubuntu(?:-|$)/i.test(l))) return null;
+      !a[0].labels.some(l=>archiveLabels.includes(l))||
+      !d[0].labels.some(l=>distributionLabels.includes(l))) return null;
     if (!devReceiptPresent(artifacts,run.id,last.sha,now)) return null;
     const artifact=artifacts.artifacts.find(x=>x.name==='dev-receipt'&&x.expired===false);
     if (!validId(artifact?.id)||artifact.workflow_run?.repository_id!==repositoryId||

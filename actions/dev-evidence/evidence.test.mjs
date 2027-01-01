@@ -204,7 +204,7 @@ test('integrated paginated proof finds final-page required jobs and rejects new 
 function baselineFixture(){
  const repo='example/game',repositoryId=100,sha='a'.repeat(40),runId=201;
  const identity={id:repositoryId,full_name:repo};
- const contract={repository:repo,repositoryId,workflowId:101,workflowPath:'.github/workflows/testflight.yml',archiveJob:'archive',distributionJob:'distribute'};
+ const contract={repository:repo,repositoryId,workflowId:101,workflowPath:'.github/workflows/testflight.yml',archiveJob:'archive',distributionJob:'distribute',archiveRunnerLabels:['macos-27','xcode-27'],distributionRunnerLabels:['ubuntu-24.04']};
  const run={id:runId,workflow_id:101,path:contract.workflowPath,event:'workflow_dispatch',
   head_sha:sha,head_branch:'main',repository:{...identity},head_repository:{...identity},
   display_title:'macq:abc-123',run_attempt:2,status:'completed',conclusion:'success'};
@@ -225,6 +225,8 @@ test('advisory baseline binds repository, exact archive and distribution attempt
  assert.equal(o.artifactId,301);assert.equal(o.archiveJobId,1);assert.equal(o.distributionJobId,2);
  assert.equal(o.digest,f.artifacts.artifacts[0].digest);
  assert.ok(!Object.hasOwn(o,'authorized')&&!Object.hasOwn(o,'receiptVerified'));
+ f.jobs.jobs[0].labels=['xcode-27'];assert.equal(observeDevBaseline(f).archiveJobId,1);
+ f.jobs.jobs[0].labels=['xcode-26'];assert.equal(observeDevBaseline(f),null);
 });
 test('baseline rejects mismatched owner, workflow, branch, latest run or uncertain trusted state',()=>{
  for(const mutate of [
@@ -234,7 +236,7 @@ test('baseline rejects mismatched owner, workflow, branch, latest run or uncerta
   f=>f.run.workflow_id=102,f=>f.run.event='push',f=>f.run.display_title='manual',
   f=>f.latest.workflow_runs[0].id++,f=>f.latest.workflow_runs[0].run_attempt++,
   f=>f.latest.workflow_runs[0].conclusion='failure',f=>f.latest.workflow_runs.push(f.run),
-  f=>delete f.contract.workflowId
+  f=>delete f.contract.workflowId,f=>delete f.contract.archiveRunnerLabels,f=>f.contract.archiveRunnerLabels=['arbitrary-mac'],f=>f.contract.distributionRunnerLabels=['windows-latest']
  ]) {const f=baselineFixture();mutate(f);assert.equal(observeDevBaseline(f),null);}
 });
 test('baseline rejects incomplete jobs, previous-attempt archive, duplicate IDs or wrong runner',()=>{
