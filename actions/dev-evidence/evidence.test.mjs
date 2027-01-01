@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { exactDevGreenWithContract, devEvidenceReader, devReceiptPresent } from './evidence.mjs';
+import { exactDevGreenWithContract, devEvidenceReader, devReceiptPresent, observeDevBaseline } from './evidence.mjs';
 
 const repo='example/repo', hash='a'.repeat(40);
 const contract=Object.freeze({repositoryId:100,devGates:Object.freeze([
@@ -198,4 +198,65 @@ test('integrated paginated proof finds final-page required jobs and rejects new 
     assert.equal(await exactDevGreenWithContract(repo,'main',hash,read,
       {repositoryId:contract.repositoryId,devGates:[g]}),!race);
   }
+});
+
+
+function baselineFixture(){
+ const repo='example/game',repositoryId=100,sha='a'.repeat(40),runId=201;
+ const identity={id:repositoryId,full_name:repo};
+ const contract={repository:repo,repositoryId,workflowId:101,workflowPath:'.github/workflows/testflight.yml',archiveJob:'archive',distributionJob:'distribute',archiveRunnerLabels:['macos-27','xcode-27'],distributionRunnerLabels:['ubuntu-24.04']};
+ const run={id:runId,workflow_id:101,path:contract.workflowPath,event:'workflow_dispatch',
+  head_sha:sha,head_branch:'main',repository:{...identity},head_repository:{...identity},
+  display_title:'macq:abc-123',run_attempt:2,status:'completed',conclusion:'success'};
+ const job=(id,name,label)=>({id,name,run_id:runId,head_sha:sha,head_branch:'main',
+  run_attempt:2,status:'completed',conclusion:'success',runner_name:'runner',labels:[label]});
+ const artifact={id:301,name:'dev-receipt',expired:false,expires_at:'2027-01-02T00:00:00Z',
+  digest:'sha256:'+'f'.repeat(64),workflow_run:{id:runId,head_sha:sha,head_branch:'main',repository_id:repositoryId,head_repository_id:repositoryId}};
+ return {repository:repo,branch:'main',metadata:{...identity,private:false},contract,
+  last:{repository:repo,sha,slot:sha,runId,conclusion:'success',devReceipt:true},
+  run,jobs:{total_count:2,jobs:[job(1,'archive','macos-27'),job(2,'distribute','ubuntu-24.04')]},
+  artifacts:{total_count:1,artifacts:[artifact]},latest:{total_count:5,workflow_runs:[structuredClone(run)]},
+  now:Date.parse('2027-01-01T00:00:00Z')};
+}
+test('advisory baseline binds repository, exact archive and distribution attempts and receipt digest',()=>{
+ const f=baselineFixture(),o=observeDevBaseline(f);
+ assert.equal(o.advisoryOnly,true);
+ assert.equal(o.sha,f.last.sha);assert.equal(o.runId,f.run.id);assert.equal(o.attempt,2);
+ assert.equal(o.artifactId,301);assert.equal(o.archiveJobId,1);assert.equal(o.distributionJobId,2);
+ assert.equal(o.digest,f.artifacts.artifacts[0].digest);
+ assert.ok(!Object.hasOwn(o,'authorized')&&!Object.hasOwn(o,'receiptVerified'));
+ f.jobs.jobs[0].labels=['xcode-27'];assert.equal(observeDevBaseline(f).archiveJobId,1);
+ f.jobs.jobs[0].labels=['xcode-26'];assert.equal(observeDevBaseline(f),null);
+});
+test('baseline rejects mismatched owner, workflow, branch, latest run or uncertain trusted state',()=>{
+ for(const mutate of [
+  f=>f.metadata.full_name='other/game',f=>f.metadata.id=101,f=>f.metadata.private=true,
+  f=>f.last.repository='old/game',f=>f.last.admittedRepository='old/game',f=>f.last.devReceipt=false,
+  f=>f.last.slot='b'.repeat(40),f=>f.branch='feature',f=>f.run.head_repository.id=999,
+  f=>f.run.workflow_id=102,f=>f.run.event='push',f=>f.run.display_title='manual',
+  f=>f.latest.workflow_runs[0].id++,f=>f.latest.workflow_runs[0].run_attempt++,
+  f=>f.latest.workflow_runs[0].conclusion='failure',f=>f.latest.workflow_runs.push(f.run),
+  f=>delete f.contract.workflowId,f=>delete f.contract.archiveRunnerLabels,f=>f.contract.archiveRunnerLabels=['arbitrary-mac'],f=>f.contract.distributionRunnerLabels=['windows-latest']
+ ]) {const f=baselineFixture();mutate(f);assert.equal(observeDevBaseline(f),null);}
+});
+test('baseline rejects incomplete jobs, previous-attempt archive, duplicate IDs or wrong runner',()=>{
+ for(const mutate of [
+  f=>f.jobs.total_count++, f=>f.jobs.jobs[1].id=f.jobs.jobs[0].id,
+  f=>f.jobs.jobs[0].run_attempt=1,f=>f.jobs.jobs[0].runner_name='',
+  f=>f.jobs.jobs[0].labels=['ubuntu-latest'],f=>f.jobs.jobs[1].labels=['macos-27'],
+  f=>f.jobs.jobs[1].conclusion='skipped',f=>f.jobs.jobs[0].head_sha='b'.repeat(40),
+  f=>{f.jobs.jobs.push({...f.jobs.jobs[0],id:9});f.jobs.total_count++}
+ ]) {const f=baselineFixture();mutate(f);assert.equal(observeDevBaseline(f),null);}
+});
+test('baseline receipt existence alone never suffices; digest, expiry, exact identities mandatory',()=>{
+ for(const mutate of [
+  f=>f.artifacts.artifacts[0].expired=true,
+  f=>f.artifacts.artifacts[0].expires_at='2026-12-31T00:00:00Z',
+  f=>f.artifacts.artifacts[0].digest='sha1:abc',
+  f=>f.artifacts.artifacts[0].workflow_run.head_repository_id=999,
+  f=>f.artifacts.artifacts[0].workflow_run.id=999,
+  f=>f.artifacts.total_count++,
+  f=>{f.artifacts.artifacts.push({...f.artifacts.artifacts[0],id:302});f.artifacts.total_count++;},
+  f=>f.jobs.jobs=[]
+ ]) {const f=baselineFixture();mutate(f);assert.equal(observeDevBaseline(f),null);}
 });
