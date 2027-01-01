@@ -80,6 +80,8 @@ jobs:
           node --check actions/weekly-release/plan.test.mjs
           node --check actions/dev-evidence/evidence.mjs
           node --check actions/dev-evidence/evidence.test.mjs
+          node --check actions/dev-evidence/source-delta.mjs
+          node --check actions/dev-evidence/source-delta.test.mjs
           node --check templates/main-ruleset/materialize-ruleset.mjs
           node --check templates/main-ruleset/materialize-ruleset.test.mjs
       - name: Run deterministic tests
