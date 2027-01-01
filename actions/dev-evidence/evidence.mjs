@@ -109,3 +109,49 @@ export const devEvidenceReader = request => ({
   jobs:(repo,id)=>readAll(request,'/repos/'+repo+'/actions/runs/'+id+'/jobs?filter=latest','jobs'),
   run:(repo,id)=>request('/repos/'+repo+'/actions/runs/'+id),
 });
+
+
+// Advisory receipt metadata + successful archive/distribution job witness.
+// The caller must supply an independently reviewed repository/workflow/job
+// contract and a trusted completion record from that repository's state.
+// The receipt contents, effective runtime inputs and signature remain
+// separate evidence; this does not authorize admission, skipping or delivery.
+export function observeDevBaseline({repository,branch,metadata,last,run,jobs,artifacts,latest,contract,now=Date.now()}={}) {
+  try {
+    const repositoryId=contract?.repositoryId, workflowId=contract?.workflowId;
+    const path=contract?.workflowPath, archiveName=contract?.archiveJob, distributeName=contract?.distributionJob;
+    if (branch!=='main'||contract?.repository!==repository||!validId(repositoryId)||!validId(workflowId)||
+      typeof path!=='string'||!/^\.github\/workflows\/[A-Za-z0-9_.-]+\.ya?ml$/.test(path)||
+      typeof archiveName!=='string'||!archiveName||typeof distributeName!=='string'||!distributeName||
+      archiveName===distributeName||!Number.isFinite(now)) return null;
+    const identity=x=>x?.id===repositoryId&&x.full_name===repository;
+    if (!identity(metadata)||metadata.private!==false||last?.repository!==repository||
+      last.conclusion!=='success'||last.devReceipt!==true||!validId(last.runId)||
+      !/^[a-f0-9]{40}$/.test(last.sha??'')||last.slot!==last.sha||
+      last.admittedRepository!==undefined&&last.admittedRepository!==repository) return null;
+    const validRun=r=>r?.id===last.runId&&r.workflow_id===workflowId&&r.path===path&&
+      r.event==='workflow_dispatch'&&r.head_sha===last.sha&&r.head_branch===branch&&
+      identity(r.repository)&&identity(r.head_repository)&&validId(r.run_attempt)&&
+      /^macq:[\w-]+$/.test(r.display_title??'')&&greenRun(r);
+    if (!validRun(run)||!validId(latest?.total_count)||!Array.isArray(latest.workflow_runs)||
+      latest.workflow_runs.length!==1||!validRun(latest.workflow_runs[0])||
+      latest.workflow_runs[0].run_attempt!==run.run_attempt) return null;
+    if (!completeList(jobs,'jobs')||!uniqueIDs(jobs.jobs)||jobs.jobs.some(j=>
+      j.run_id!==run.id||j.head_sha!==last.sha||j.head_branch!==branch||
+      !validId(j.run_attempt)||j.run_attempt>run.run_attempt)) return null;
+    const a=jobs.jobs.filter(j=>j.name===archiveName), d=jobs.jobs.filter(j=>j.name===distributeName);
+    const validJob=j=>greenRun(j)&&j.run_attempt===run.run_attempt&&
+      typeof j.runner_name==='string'&&j.runner_name.length>0&&Array.isArray(j.labels);
+    if (a.length!==1||d.length!==1||!validJob(a[0])||!validJob(d[0])||
+      !a[0].labels.some(l=>typeof l==='string'&&/^macos(?:-|$)/i.test(l))||
+      !d[0].labels.some(l=>typeof l==='string'&&/^ubuntu(?:-|$)/i.test(l))) return null;
+    if (!devReceiptPresent(artifacts,run.id,last.sha,now)) return null;
+    const artifact=artifacts.artifacts.find(x=>x.name==='dev-receipt'&&x.expired===false);
+    if (!validId(artifact?.id)||artifact.workflow_run?.repository_id!==repositoryId||
+      artifact.workflow_run?.head_repository_id!==repositoryId||
+      !/^sha256:[a-f0-9]{64}$/.test(artifact.digest??'')) return null;
+    return {kind:'dev-baseline-metadata-v1',repository,repositoryId,sha:last.sha,runId:run.id,
+      attempt:run.run_attempt,archiveJobId:a[0].id,distributionJobId:d[0].id,
+      artifactId:artifact.id,digest:artifact.digest,advisoryOnly:true};
+  } catch { return null; }
+}
