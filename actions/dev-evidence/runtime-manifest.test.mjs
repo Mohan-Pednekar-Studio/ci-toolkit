@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
+import {observeReviewedSourceDelta} from './source-delta.mjs';
+import {observeLegacyDevReceipt} from './receipt-archive.mjs';
 import {compareAdvisoryArchiveRuntime as compare} from './runtime-manifest.mjs';
 const now=1800000000000,repo='example/game',base='a'.repeat(40),head='b'.repeat(40),dig='sha256:'+'c'.repeat(64);
 function fixture(){
@@ -85,4 +88,86 @@ test('producer proof schemas reject unknown own fields and accessor substitution
   f.source=Object.freeze(Object.fromEntries(Object.entries(f.source).reverse()));
   f.receipt=Object.freeze(Object.fromEntries(Object.entries(f.receipt).reverse()));
   assert.deepEqual(compare(f),expected);
+});
+
+
+test('dense, unique, descriptor-checked arrays reject holes, getters and unreviewed array properties',()=>{
+ const selectors=[f=>[f.contract,'recipeKeys'],f=>[f.contract,'dependencyKeys'],f=>[f.contract,'featureKeys'],f=>[f.source,'changedPaths']];
+ for(const select of selectors){
+  const f=fixture(),[parent,k]=select(f);parent[k]=new Array(1);
+  assert.equal(compare(f),null,k+' sparse');
+  for(const mutate of [
+   a=>{a.extra='unreviewed';},
+   a=>{Object.defineProperty(a,'extra',{value:'hidden'});},
+   a=>{a[Symbol('unknown')]='hidden';},
+   a=>{Object.defineProperty(a,'0',{enumerable:false});},
+   a=>{a.push(a[0]);},
+   a=>{Object.setPrototypeOf(a,Object.create(Array.prototype));},
+  ]){
+   const f=fixture(),[parent,k]=select(f);mutate(parent[k]);assert.equal(compare(f),null,k);
+  }
+  {
+   const f=fixture(),[parent,k]=select(f),a=parent[k],v=a[0];let reads=0;
+   Object.defineProperty(a,'0',{enumerable:true,get(){reads++;throw Error('accessor');}});
+   assert.equal(compare(f),null,k);assert.equal(reads,0);
+   Object.defineProperty(parent,k,{value:new Proxy([v],{get(){reads++;throw Error('proxy');}}),enumerable:true});
+   assert.equal(compare(f),null,k);assert.equal(reads,0);
+  }
+ }
+ // The old sparse-array hole allowed arbitrary non-SHA runtime field data
+ // to hash as an apparent reviewed recipe equality, even with a getter.
+ const f=fixture();f.contract.recipeKeys=new Array(1);
+ f.archive.runtime.recipes={arbitrary:'not-a-sha'};f.prospective.runtime.recipes={arbitrary:'not-a-sha'};
+ assert.equal(compare(f),null);
+ let reads=0;Object.defineProperty(f.archive.runtime.recipes,'arbitrary',{enumerable:true,get(){reads++;return 'not-a-sha';}});
+ assert.equal(compare(f),null);assert.equal(reads,0);
+ for(const changedPaths of [['../escape'],['.git/config'],['a//b'],['a\\b']]){
+  const f=fixture();f.source.changedPaths=changedPaths;assert.equal(compare(f),null);
+ }
+ const sameTree=fixture();sameTree.source.afterTree=sameTree.source.beforeTree;assert.equal(compare(sameTree),null);
+});
+
+test('top-level wrapper rejects invalid inputs, unknown fields and accessors without running getters',()=>{
+ for(const x of [null,undefined,1,[],{},Object.create({})])assert.equal(compare(x),null);
+ for(const key of ['archive','prospective','source','receipt','contract','now']){
+  const f=fixture();let reads=0;
+  Object.defineProperty(f,key,{enumerable:true,get(){reads++;throw Error('top getter');}});
+  assert.equal(compare(f),null,key);assert.equal(reads,0);
+ }
+ for(const extra of [o=>{o.extra=1;},o=>{Object.defineProperty(o,'extra',{value:1});},o=>{o[Symbol('extra')]=1;}]){
+  const f=fixture();extra(f);assert.equal(compare(f),null);
+ }
+ let reads=0;const proxy=new Proxy(fixture(),{getPrototypeOf(){reads++;throw Error('trap');},get(){reads++;throw Error('trap');}});
+ assert.equal(compare(proxy),null);assert.equal(reads,0);
+ const f=fixture(),timestamp=Date.now();delete f.now;f.archive.observedAt=timestamp-1000;f.prospective.observedAt=timestamp;
+ assert.equal(compare(f)?.kind,'archive-runtime-fields-equal-v1');
+});
+
+test('actual source-delta and receipt-archive producer outputs compose with frozen reordered JSON records',()=>{
+ const f=fixture();
+ const gitHash=(type,bytes)=>createHash('sha1').update(type+' '+bytes.length+'\0').update(bytes).digest('hex');
+ const blob=text=>gitHash('blob',Buffer.from(text));
+ const anchor={path:'archive.yml',mode:'100644',sha:blob('exact reviewed recipe')};
+ const tree=(sha,doc)=>{
+  const rows=[{...anchor,type:'blob'},{path:'notes.md',mode:'100644',type:'blob',sha:blob(doc)}];
+  const root=gitHash('tree',Buffer.concat(rows.flatMap(e=>[Buffer.from(e.mode+' '+e.path+'\0'),Buffer.from(e.sha,'hex')])));
+  return {commit:{sha,tree:{sha:root}},response:{sha:root,truncated:false,tree:rows}};
+ };
+ f.source=observeReviewedSourceDelta({repository:repo,repositoryId:4,metadata:{id:4,full_name:repo,private:false},base,head,
+  before:tree(base,'old'),after:tree(head,'new'),contract:{repository:repo,repositoryId:4,anchors:[anchor],reviewedNonNativePaths:[{path:'notes.md',mode:'100644'}]},
+  comparison:{status:'ahead',base_commit:{sha:base},merge_base_commit:{sha:base},behind_by:0,ahead_by:1,total_commits:1,commits:[{sha:head}],files:[{filename:'notes.md',status:'modified'}]}});
+ assert.deepEqual(f.source?.changedPaths,['notes.md']);
+ // Test-only stored single-entry ZIP of the exact existing five-field jq receipt.
+ const bytes=Buffer.from('UEsDBBQAAAAAAAAAIV5s9X+miwAAAIsAAAAQAAAAZGV2LXJlY2VpcHQuanNvbnsKICAicmVwbyI6ICJleGFtcGxlL2dhbWUiLAogICJzaGEiOiAiYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYSIsCiAgInZlcnNpb24iOiAiMS4yLjMiLAogICJidWlsZCI6ICI0MiIsCiAgInJ1bl9pZCI6ICIxMCIKfQpQSwECFAMUAAAAAAAAACFebPV/posAAACLAAAAEAAAAAAAAAAAAAAAgAEAAAAAZGV2LXJlY2VpcHQuanNvblBLBQYAAAAAAQABAD4AAAC5AAAAAAA=','base64');
+ const digest='sha256:'+createHash('sha256').update(bytes).digest('hex');
+ const baseline={kind:'dev-baseline-metadata-v1',advisoryOnly:true,repository:repo,repositoryId:4,runId:10,attempt:1,sha:base,artifactId:7,digest};
+ const artifact={id:7,name:'dev-receipt',expired:false,digest,size_in_bytes:bytes.length,expires_at:new Date(now+1000).toISOString(),workflow_run:{id:10,head_sha:base,head_branch:'main',repository_id:4,head_repository_id:4}};
+ f.receipt=observeLegacyDevReceipt({baseline,bytes,artifact,now});
+ assert.equal(f.receipt?.digest,digest);assert.ok(Object.isFrozen(f.receipt));
+ f.archive.binding.digest=digest;
+ const expected=compare(f);assert.equal(expected?.kind,'archive-runtime-fields-equal-v1');
+ const freezeReverse=x=>x&&typeof x==='object'?
+  Object.freeze(Array.isArray(x)?x.slice().reverse().map(freezeReverse):
+   Object.fromEntries(Object.entries(x).reverse().map(([k,v])=>[k,freezeReverse(v)]))):x;
+ assert.deepEqual(compare(freezeReverse(f)),expected);
 });
