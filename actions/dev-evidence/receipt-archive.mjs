@@ -17,7 +17,9 @@ function crc32(bytes) {
 // path aliases, multiple entries, unsupported compression, trailing archives,
 // unbounded extraction or filesystem operations. Fail closed if a provider
 // changes its format; actual provider bytes must be tested before activation.
-function readLegacyReceiptZip(bytes) {
+// Shared strict parser; only explicit reviewed filenames and bounded bodies.
+export function readBoundedEvidenceZip(bytes, filename, maxBody=bodyBound) {
+  assert(['dev-receipt.json','archive-runtime.json'].includes(filename)&&Number.isSafeInteger(maxBody)&&maxBody>0&&maxBody<=32768,'Unreviewed evidence archive contract');
   assert(Buffer.isBuffer(bytes)&&bytes.length>=98&&bytes.length<=bound,'Invalid receipt archive bound');
   const read16=p=>{assert(p>=0&&p+2<=bytes.length,'Truncated ZIP');return bytes.readUInt16LE(p);};
   const read32=p=>{assert(p>=0&&p+4<=bytes.length,'Truncated ZIP');return bytes.readUInt32LE(p);};
@@ -28,10 +30,10 @@ function readLegacyReceiptZip(bytes) {
   assert(c>=30&&c+46<=e&&c+centralSize===e&&read32(c)===0x02014b50,'Invalid ZIP directory');
   const flags=read16(c+8),method=read16(c+10),crc=read32(c+16),compressed=read32(c+20),size=read32(c+24);
   const n=read16(c+28),extra=read16(c+30),comment=read16(c+32),external=read32(c+38);
-  assert((flags&~0x808)===0&&[0,8].includes(method)&&size>0&&size<=bodyBound&&compressed>0&&compressed<=bound&&
+  assert((flags&~0x808)===0&&[0,8].includes(method)&&size>0&&size<=maxBody&&compressed>0&&compressed<=bound&&
     read16(c+34)===0&&read32(c+42)===0&&c+46+n+extra+comment===e&&comment===0&&
     (external&0x10)===0&&((external>>>28)===0||(external>>>28)===8),'Unsupported ZIP entry');
-  const name=Buffer.from('dev-receipt.json','ascii');
+  const name=Buffer.from(filename,'ascii');
   assert(n===name.length&&bytes.subarray(c+46,c+46+n).equals(name),'Wrong ZIP filename');
   function extras(start,len,central) {
     let p=start,end=start+len,seenTimestamp=false;
@@ -66,7 +68,7 @@ function readLegacyReceiptZip(bytes) {
   const payload=bytes.subarray(dataStart,endData);
   let result=payload;
   if(method===8) {
-    const inflated=inflateRawSync(payload,{maxOutputLength:bodyBound,info:true});
+    const inflated=inflateRawSync(payload,{maxOutputLength:maxBody,info:true});
     assert(inflated.engine.bytesWritten===payload.length,'Trailing compressed bytes');
     result=inflated.buffer;
   }
@@ -86,7 +88,7 @@ export function observeLegacyDevReceipt({baseline,bytes,artifact,now=Date.now()}
       artifact.workflow_run?.id!==baseline.runId||artifact.workflow_run?.head_sha!==baseline.sha||
       artifact.workflow_run?.head_branch!=='main'||artifact.workflow_run?.repository_id!==baseline.repositoryId||
       artifact.workflow_run?.head_repository_id!==baseline.repositoryId) return null;
-    const payload=readLegacyReceiptZip(bytes);
+    const payload=readBoundedEvidenceZip(bytes,'dev-receipt.json');
     const body=new TextDecoder('utf-8',{fatal:true}).decode(payload);
     const record=JSON.parse(body);
     if(!record||record.repo!==baseline.repository||record.sha!==baseline.sha||

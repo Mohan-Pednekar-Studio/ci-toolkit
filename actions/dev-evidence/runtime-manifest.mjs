@@ -51,6 +51,24 @@ const fields=['kind','role','repository','repositoryId','sourceSha','observedAt'
 const sourceFields=['kind','repository','repositoryId','base','head','beforeTree','afterTree','changedPaths','advisoryOnly'];
 const receiptFields=['kind','repository','repositoryId','sha','runId','attempt','artifactId','digest','version','build','advisoryOnly'];
 const inputFields=['archive','prospective','source','receipt','contract'];
+
+// An explicit reviewed field allowlist, shared by the producer and comparator.
+// This does not observe runtime or accept environment dumps.
+export function normalizeReviewedRuntime(r,contract) {
+  try {
+    if(!shape(contract,['repository','repositoryId','profile','recipeKeys','dependencyKeys','featureKeys','maxCandidateAgeMs'])||
+      typeof contract.repository!=='string'||!/^[-A-Za-z0-9_.]+\/[-A-Za-z0-9_.]+$/.test(contract.repository)||
+      !id(contract.repositoryId)||!label(contract.profile)||!keysValid(contract.recipeKeys)||
+      !keysValid(contract.dependencyKeys)||!keysValid(contract.featureKeys)||!id(contract.maxCandidateAgeMs)||
+      contract.maxCandidateAgeMs>300000||
+      !shape(r,runtimeKeys)||r.profile!==contract.profile||!epoch(r.configRevision)||!epoch(r.signingRevision)||
+      !validToolchain(r.toolchain)||!map(r.recipes,contract.recipeKeys,sha)||
+      !map(r.dependencies,contract.dependencyKeys,digest)||!map(r.features,contract.featureKeys,v=>typeof v==='boolean'))return null;
+    return {profile:r.profile,configRevision:r.configRevision,signingRevision:r.signingRevision,
+      toolchain:sortedMap(r.toolchain),recipes:sortedMap(r.recipes),dependencies:sortedMap(r.dependencies),features:sortedMap(r.features)};
+  } catch {return null;}
+}
+
 export function compareAdvisoryArchiveRuntime(input) {
   try {
     // Validate before destructuring so even throwing accessor inputs fail
@@ -69,19 +87,14 @@ export function compareAdvisoryArchiveRuntime(input) {
       !shape(receipt,receiptFields)||receipt.kind!=='legacy-dev-receipt-content-v1'||receipt.advisoryOnly!==true||!identity(receipt)||
       receipt.sha!==source.base||typeof receipt.version!=='string'||!/^\d{1,9}\.\d{1,9}\.\d{1,9}$/.test(receipt.version)||
       typeof receipt.build!=='string'||!/^[1-9]\d{0,14}$/.test(receipt.build)||!id(receipt.runId)||!id(receipt.attempt)||!id(receipt.artifactId)||!digest(receipt.digest))return null;
-    const validRuntime=r=>shape(r,runtimeKeys)&&r.profile===contract.profile&&epoch(r.configRevision)&&epoch(r.signingRevision)&&
-       validToolchain(r.toolchain)&&
-       map(r.recipes,contract.recipeKeys,sha)&&map(r.dependencies,contract.dependencyKeys,digest)&&
-       map(r.features,contract.featureKeys,v=>typeof v==='boolean');
+    const validRuntime=r=>normalizeReviewedRuntime(r,contract)!==null;
     const valid=(x,role,sourceSha)=>shape(x,fields)&&x.kind==='archive-runtime-observation-v1'&&x.role===role&&
        identity(x)&&x.sourceSha===sourceSha&&id(x.observedAt)&&x.observedAt<=now&&validRuntime(x.runtime);
     if(!valid(archive,'archived',source.base)||!valid(prospective,'prospective',source.head)||
       !shape(archive.binding,bindingKeys)||!bindingKeys.every(k=>archive.binding[k]===receipt[k])||
       prospective.binding!==null||now-prospective.observedAt>contract.maxCandidateAgeMs||
       prospective.observedAt<archive.observedAt)return null;
-    const normalize=r=>({profile:r.profile,configRevision:r.configRevision,signingRevision:r.signingRevision,
-        toolchain:sortedMap(r.toolchain),recipes:sortedMap(r.recipes),dependencies:sortedMap(r.dependencies),features:sortedMap(r.features)});
-    const before=hash(normalize(archive.runtime)),after=hash(normalize(prospective.runtime));
+    const before=hash(normalizeReviewedRuntime(archive.runtime,contract)),after=hash(normalizeReviewedRuntime(prospective.runtime,contract));
     if(before!==after)return null;
     return Object.freeze({kind:'archive-runtime-fields-equal-v1',repository:contract.repository,
       repositoryId:contract.repositoryId,base:source.base,head:source.head,receiptArtifactId:receipt.artifactId,
